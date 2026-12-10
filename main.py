@@ -1,6 +1,8 @@
+import asyncio
 import io
 import logging
 import os
+from aiohttp import web
 from google import genai
 from google.genai import types
 from telegram import Update
@@ -11,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+PORT = int(os.environ.get("PORT", "10000"))
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -60,7 +63,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             ),
         )
 
-        reply_text = (response.text or "").strip() or "Signal : ATTENDRE\nEntrée : Aucune\nSL : Aucune\nTP : Aucune\nDurée : Aucune"
+        reply_text = (
+            (response.text or "").strip()
+            or "Signal : ATTENDRE\nEntrée : Aucune\nSL : Aucune\nTP : Aucune\nDurée : Aucune"
+        )
         await status_msg.edit_text(reply_text)
 
     except Exception as exc:
@@ -68,11 +74,41 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await status_msg.edit_text("Erreur pendant l'analyse. Réessaie avec une capture nette.")
 
 
+async def health_check(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
+
+
+async def run_all() -> None:
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/health", health_check)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info("Serveur HTTP démarré sur le port %s", PORT)
+
+    ptb_app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    ptb_app.add_handler(CommandHandler("start", start))
+    ptb_app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+
+    await ptb_app.initialize()
+    await ptb_app.start()
+    await ptb_app.updater.start_polling(drop_pending_updates=True)
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await ptb_app.updater.stop()
+        await ptb_app.stop()
+        await ptb_app.shutdown()
+        await runner.cleanup()
+
+
 def main() -> None:
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.run_polling(drop_pending_updates=True)
+    asyncio.run(run_all())
 
 
 if __name__ == "__main__":
