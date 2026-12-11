@@ -10,6 +10,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from telegram import Update
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -23,22 +24,19 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("trading-bot")
-# Évite de logger les URL complètes (elles contiennent le token Telegram)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext.Updater").setLevel(logging.WARNING)
 
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise SystemExit("Variables manquantes : TELEGRAM_TOKEN et/ou GEMINI_API_KEY")
 
-# Modèle principal + modèles de secours (utilisés si 404 / quota / surcharge).
-# Surchargeable sans toucher au code via GEMINI_MODEL et GEMINI_FALLBACK_MODELS
-# (liste séparée par des virgules) dans les variables d'environnement Render.
 PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 FALLBACK_MODELS = [
     m.strip()
@@ -54,7 +52,7 @@ MAX_ATTEMPTS_PER_MODEL = 3
 
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_S * 1000),  # en ms
+    http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_S * 1000),
 )
 
 SYSTEM_PROMPT = """Tu es un assistant d'analyse graphique rapide pour trader.
@@ -78,15 +76,11 @@ FALLBACK_REPLY = (
 )
 
 
-# --------------------------------------------------------------------------
-# Appel Gemini avec gestion d'erreurs
-# --------------------------------------------------------------------------
 class AnalysisError(Exception):
-    """Erreur avec un message déjà prêt à être affiché à l'utilisateur."""
+    """Erreur prête à être affichée à l'utilisateur."""
 
 
 async def call_gemini(image_bytes: bytes, mime_type: str) -> str:
-    """Appelle Gemini (async). Gère 404 / 429 / 5xx avec retry + modèles de secours."""
     last_code = None
 
     for model in MODELS:
@@ -113,23 +107,23 @@ async def call_gemini(image_bytes: bytes, mime_type: str) -> str:
                 last_code = code
                 logger.warning(
                     "Gemini APIError modèle=%s tentative=%d code=%s msg=%s",
-                    model, attempt, code, getattr(exc, "message", exc),
+                    model,
+                    attempt,
+                    code,
+                    getattr(exc, "message", exc),
                 )
-
                 if code == 404:
-                    # Modèle inconnu / retiré -> on passe directement au suivant
                     break
                 if code in (400, 401, 403):
-                    # Clé invalide, API non activée, requête invalide : inutile de réessayer
                     raise AnalysisError(
-                        f"Erreur API Gemini ({code}). Vérifie GEMINI_API_KEY et l'accès au modèle."
+                        f"Erreur API Gemini ({code}). Vérifie GEMINI_API_KEY."
                     ) from exc
                 if code in (429, 500, 502, 503, 504):
                     if attempt < MAX_ATTEMPTS_PER_MODEL:
-                        await asyncio.sleep(2 ** attempt)  # 2s, 4s
+                        await asyncio.sleep(2**attempt)
                         continue
-                    break  # on tente le modèle suivant (quota séparé souvent)
-                raise AnalysisError(f"Erreur API Gemini inattendue ({code}).") from exc
+                    break
+                raise AnalysisError(f"Erreur API Gemini ({code}).") from exc
 
             except asyncio.TimeoutError:
                 logger.warning("Timeout Gemini modèle=%s tentative=%d", model, attempt)
@@ -138,17 +132,12 @@ async def call_gemini(image_bytes: bytes, mime_type: str) -> str:
                 break
 
     if last_code == 429:
-        raise AnalysisError("Quota Gemini atteint pour le moment. Réessaie dans une minute.")
+        raise AnalysisError("Quota Gemini atteint. Réessaie dans une minute.")
     if last_code == 404:
-        raise AnalysisError(
-            "Aucun modèle Gemini valide trouvé. Vérifie la variable GEMINI_MODEL sur Render."
-        )
+        raise AnalysisError("Aucun modèle Gemini valide trouvé. Vérifie GEMINI_MODEL.")
     raise AnalysisError("Gemini ne répond pas pour le moment. Réessaie dans un instant.")
 
 
-# --------------------------------------------------------------------------
-# Mise en forme stricte de la réponse (5 lignes)
-# --------------------------------------------------------------------------
 _KEY_MAP = {
     "signal": "Signal",
     "entrée": "Entrée",
@@ -159,7 +148,8 @@ _KEY_MAP = {
     "duree": "Durée",
 }
 _LINE_RE = re.compile(
-    r"^[\W_]*(signal|entrée|entree|sl|tp|durée|duree)[\W_]*:\s*(.+)$", re.IGNORECASE
+    r"^[\W_]*(signal|entrée|entree|sl|tp|durée|duree)[\W_]*:\s*(.+)$",
+    re.IGNORECASE,
 )
 
 
@@ -179,17 +169,16 @@ def format_reply(raw: str) -> str:
     values["Signal"] = found[0] if len(found) == 1 else "ATTENDRE"
 
     return "\n".join(
-        f"{k} : {values.get(k) or 'Aucune'}" for k in ("Signal", "Entrée", "SL", "TP", "Durée")
+        f"{k} : {values.get(k) or 'Aucune'}"
+        for k in ("Signal", "Entrée", "SL", "TP", "Durée")
     )
 
 
-# --------------------------------------------------------------------------
-# Handlers Telegram
-# --------------------------------------------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "Bot prêt. Envoie la capture d'écran de ton graphique pour obtenir Signal, Entrée, SL et TP."
-    )
+    if update.message:
+        await update.message.reply_text(
+            "Bot prêt et actif. Envoie la capture de ton graphique pour obtenir Signal, Entrée, SL et TP."
+        )
 
 
 async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -198,10 +187,10 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     if msg.photo:
-        tg_file_obj = msg.photo[-1]  # meilleure résolution
+        tg_file_obj = msg.photo[-1]
         mime_type = "image/jpeg"
     elif msg.document and (msg.document.mime_type or "").startswith("image/"):
-        tg_file_obj = msg.document  # image envoyée « en fichier »
+        tg_file_obj = msg.document
         mime_type = msg.document.mime_type
     else:
         return
@@ -214,24 +203,107 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await tg_file.download_to_memory(out=buf)
         raw = await call_gemini(buf.getvalue(), mime_type)
         await status_msg.edit_text(format_reply(raw))
-
     except AnalysisError as exc:
         await status_msg.edit_text(str(exc))
     except Exception:
         logger.exception("Erreur inattendue pendant l'analyse")
-        await status_msg.edit_text("Erreur pendant l'analyse. Réessaie avec une capture nette.")
+        await status_msg.edit_text(
+            "Erreur pendant l'analyse. Réessaie avec une capture nette."
+        )
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    # Capte aussi l'erreur « Conflict » si deux instances font du polling en même temps
-    logger.error("Erreur Telegram non gérée", exc_info=context.error)
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.warning(
+            "Conflit Telegram détecté (autre instance active avec le même token). Nouvelle tentative prévue."
+        )
+        return
+    logger.error("Erreur Telegram non gérée", exc_info=err)
 
 
-# --------------------------------------------------------------------------
-# Serveur HTTP (pour Render Web Service) + polling Telegram
-# --------------------------------------------------------------------------
 async def health_check(request: web.Request) -> web.Response:
-    return web.Response(text="OK")
+    return web.Response(status=200, text="OK")
+
+
+async def start_http_server(port: int) -> web.AppRunner:
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/health", health_check)
+    runner = web.AppRunner(web_app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    logger.info("Serveur HTTP prêt pour UptimeRobot sur le port %s", port)
+    return runner
+
+
+async def run_telegram_loop(stop_event: asyncio.Event) -> None:
+    """Fait tourner le bot en boucle et le relance automatiquement en cas de coupure."""
+    backoff = 3
+
+    while not stop_event.is_set():
+        ptb_app = (
+            ApplicationBuilder()
+            .token(TELEGRAM_TOKEN)
+            .concurrent_updates(True)
+            .build()
+        )
+        ptb_app.add_handler(CommandHandler("start", start))
+        ptb_app.add_handler(
+            MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image)
+        )
+        ptb_app.add_error_handler(on_error)
+
+        polling_started = False
+        try:
+            await ptb_app.initialize()
+            await ptb_app.start()
+            await ptb_app.updater.start_polling(
+                drop_pending_updates=True,
+                allowed_updates=Update.ALL_TYPES,
+            )
+            polling_started = True
+            backoff = 3
+            logger.info("Bot Telegram connecté en boucle")
+
+            while not stop_event.is_set():
+                if not ptb_app.updater.running:
+                    raise RuntimeError("Le polling Telegram s'est arrêté de manière inattendue.")
+                await asyncio.sleep(5)
+
+        except Conflict:
+            logger.warning(
+                "Conflit getUpdates : une autre instance tourne peut-être encore. Attente %ss...",
+                backoff,
+            )
+        except (NetworkError, TimedOut) as exc:
+            logger.warning("Coupure réseau Telegram (%s). Reconnexion dans %ss...", exc, backoff)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Erreur dans la boucle Telegram (%s). Relance dans %ss...", exc, backoff)
+
+        finally:
+            try:
+                if polling_started and ptb_app.updater.running:
+                    await ptb_app.updater.stop()
+            except Exception:
+                pass
+            try:
+                if ptb_app.running:
+                    await ptb_app.stop()
+            except Exception:
+                pass
+            try:
+                await ptb_app.shutdown()
+            except Exception:
+                pass
+
+        if not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                backoff = min(backoff * 2, 30)
 
 
 async def run_all() -> None:
@@ -240,42 +312,31 @@ async def run_all() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:  # Windows
+        except NotImplementedError:
             pass
 
-    # 1) Serveur HTTP en premier : Render doit voir le port ouvert rapidement
-    web_app = web.Application()
-    web_app.router.add_get("/", health_check)
-    web_app.router.add_get("/health", health_check)
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    logger.info("Serveur HTTP démarré sur le port %s", PORT)
-    logger.info("Modèles Gemini (ordre d'essai) : %s", MODELS)
-
-    # 2) Bot Telegram en polling
-    ptb_app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
-    ptb_app.add_handler(CommandHandler("start", start))
-    ptb_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_image))
-    ptb_app.add_error_handler(on_error)
-
-    await ptb_app.initialize()
-    await ptb_app.start()
-    await ptb_app.updater.start_polling(drop_pending_updates=True)
-    logger.info("Bot Telegram démarré (polling)")
+    runner = await start_http_server(PORT)
+    logger.info("Modèles Gemini actifs : %s", MODELS)
 
     try:
-        await stop_event.wait()
+        await run_telegram_loop(stop_event)
     finally:
-        logger.info("Arrêt en cours...")
-        await ptb_app.updater.stop()
-        await ptb_app.stop()
-        await ptb_app.shutdown()
+        logger.info("Fermeture propre du service...")
         await runner.cleanup()
 
 
 def main() -> None:
-    asyncio.run(run_all())
+    while True:
+        try:
+            asyncio.run(run_all())
+            break
+        except KeyboardInterrupt:
+            break
+        except Exception:
+            logger.exception("Crash global inattendu, relance du processus dans 5s...")
+            import time
+
+            time.sleep(5)
 
 
 if __name__ == "__main__":
